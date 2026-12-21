@@ -1,0 +1,36 @@
+services:
+  google-ip:
+    image: ghcr.io/baekey/google_ip:latest
+    # 如果想在本地直接构建，取消下面一行的注释：
+    # build: .
+    container_name: google-ip-reanchor
+    restart: unless-stopped
+    environment:
+      # 时区与定时规则（默认每 20 分钟一轮，与原项目 README 一致）
+      TZ: UTC
+      CRON_SCHEDULE: "*/20 * * * *"
+      # 启动容器时是否立刻跑一轮（true / false）
+      RUN_ON_START: "true"
+
+      # 方式一：按内置城市代码（运行 docker run --rm ... regions 可查看全部 67 个城市）
+      REGION: JP-Tokyo
+
+      # 方式二：按自定义经纬度（使用此方式时请注释掉上面的 REGION）
+      # LAT: "35.6812"
+      # LON: "139.7671"
+      # GL: JP
+      # HL: ja
+
+      # 可选：双栈机器指定 IPv4（4）或 IPv6（6）；不填则跟随系统默认
+      # IP_VERSION: "4"
+
+      # 可选：多 IP 机器绑定出口 IP 或网卡名
+      # BIND: ""
+
+      # 可选：其他开关
+      # ACTIONS: "0"          # 0 表示默认随机 5-8 个动作
+      # NO_PROBE: "false"     # true 表示跑完不做三核自检
+      # NO_MAINTAIN: "false"  # true 表示关闭连续 OK 3 天后的自动降频
+    volumes:
+      # 持久化日志、探针历史、Cookie、词库缓存、保养状态
+      - ./data:/data
