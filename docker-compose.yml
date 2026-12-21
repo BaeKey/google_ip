@@ -1,10 +1,13 @@
 services:
   google-ip:
-    image: ghcr.io/baekey/google_ip:latest
+    # 推送到 GitHub 后，把 <你的GitHub用户名> 替换为实际用户名（全小写）
+    image: ghcr.io/<你的GitHub用户名>/google_ip:latest
     # 如果想在本地直接构建，取消下面一行的注释：
     # build: .
     container_name: google-ip-reanchor
     restart: unless-stopped
+    # 使用宿主机网络，容器才能同时访问 VPS 的 IPv4 和 IPv6
+    network_mode: host
     environment:
       # 时区与定时规则（默认每 20 分钟一轮，与原项目 README 一致）
       TZ: UTC
@@ -21,16 +24,21 @@ services:
       # GL: JP
       # HL: ja
 
-      # 可选：双栈机器指定 IPv4（4）或 IPv6（6）；不填则跟随系统默认
-      # IP_VERSION: "4"
+      # 协议族：both（同时养护 IPv4 和 IPv6）/ 4（仅 IPv4）/ 6（仅 IPv6）
+      IP_VERSION: "both"
 
-      # 可选：多 IP 机器绑定出口 IP 或网卡名
+      # 可选：多 IP 机器绑定单个出口 IP 或网卡名（不能与 IP_VERSION: "both" 同用）
       # BIND: ""
 
-      # 可选：其他开关
-      # ACTIONS: "0"          # 0 表示默认随机 5-8 个动作
-      # NO_PROBE: "false"     # true 表示跑完不做三核自检
-      # NO_MAINTAIN: "false"  # true 表示关闭连续 OK 3 天后的自动降频
+      # 可选：保持注释即最佳默认（随机 5-8 动作 + 三核自检 + 连续 OK 3 天自动降频）
+      # ACTIONS: "0"          # 设为非 0 会固定动作数并跳过自动降频
+      # NO_PROBE: "false"     # 设为 true 会无法记录判定且无法触发自动降频
+      # NO_MAINTAIN: "false"  # 设为 true 会关闭连续 OK 3 天后的自动降频
     volumes:
       # 持久化日志、探针历史、Cookie、词库缓存、保养状态
       - ./data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"

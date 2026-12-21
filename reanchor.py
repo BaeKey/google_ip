@@ -70,26 +70,49 @@ def _ipresolve(ip_version):
 
 
 class Transport:
-    """按 impersonate 目标发请求；cookies 用普通 dict 由上层持久化。"""
+    """按 impersonate 目标复用 Session 发请求；cookies 用普通 dict 由上层持久化。"""
 
     def __init__(self, impersonate: str, interface: str | None = None,
                  ip_version: str | None = None):
         self.impersonate = impersonate
         self.interface = interface
         self.ip_version = ip_version
+        self._session = None
+        if HAVE_CFFI:
+            kw = dict(impersonate=impersonate)
+            if interface:
+                kw["interface"] = interface
+            opts = _ipresolve(ip_version)
+            if opts:
+                kw["curl_options"] = opts
+            self._session = cffi_requests.Session(**kw)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+    def close(self):
+        if self._session is not None:
+            try:
+                self._session.close()
+            except Exception:
+                pass
+            self._session = None
 
     def get(self, url, headers=None, cookies=None, allow_redirects=True):
         headers = headers or {}
         if HAVE_CFFI:
-            kw = dict(headers=headers, cookies=cookies or {},
-                      allow_redirects=allow_redirects, timeout=TIMEOUT,
-                      impersonate=self.impersonate)
-            if self.interface:
-                kw["interface"] = self.interface
-            opts = _ipresolve(self.ip_version)
-            if opts:
-                kw["curl_options"] = opts
-            r = cffi_requests.get(url, **kw)
+            if self._session is None:
+                self._session = cffi_requests.Session(impersonate=self.impersonate)
+            r = self._session.get(
+                url,
+                headers=headers,
+                cookies=cookies or {},
+                allow_redirects=allow_redirects,
+                timeout=TIMEOUT,
+            )
             new_cookies = {}
             try:
                 new_cookies = r.cookies.get_dict()
@@ -196,8 +219,8 @@ def fetch_trending(region, ip_version=None, interface=None):
     url = f"https://trends.google.com/trending/rss?geo={geo_code(region)}"
     try:
         if HAVE_CFFI:
-            t = Transport("chrome142", interface, ip_version)
-            _, _, text, _ = t.get(url, headers={"User-Agent": PERSONAS[0][3]})
+            with Transport("chrome142", interface, ip_version) as t:
+                _, _, text, _ = t.get(url, headers={"User-Agent": PERSONAS[0][3]})
             root = ET.fromstring(text.encode())
         else:
             req = urllib.request.Request(url, headers={"User-Agent": PERSONAS[0][3]})
@@ -237,12 +260,45 @@ def load_keywords(region, log, ip_version=None, interface=None):
 # --------------------------------------------------------------------------
 # 日志与状态
 # --------------------------------------------------------------------------
-def make_logger(region_code):
+LOG_MAX_BYTES = 1 * 1024 * 1024       # reanchor.log 超过 1MB 自动轮转（仅保留最近一份备份，总计 <= 2MB）
+PROBE_MAX_BYTES = 2 * 1024 * 1024     # probe_history.jsonl 超过 2MB 自动裁剪
+PROBE_KEEP_LINES = 3000               # 裁剪时保留最近 3000 条（双栈全量约 20 天，远超保养模式 3 天需求）
+
+
+def _rotate_log_if_needed(log_file: Path):
+    try:
+        if log_file.exists() and log_file.stat().st_size > LOG_MAX_BYTES:
+            bak = log_file.with_suffix(log_file.suffix + ".1")
+            os.replace(log_file, bak)
+    except OSError:
+        pass
+
+
+def _trim_probe_history_if_needed(path: Path):
+    try:
+        if not path.exists() or path.stat().st_size <= PROBE_MAX_BYTES:
+            return
+        lines = []
+        for line in _iter_lines_reverse(path):
+            lines.append(line)
+            if len(lines) >= PROBE_KEEP_LINES:
+                break
+        lines.reverse()
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def make_logger(region_code, ip_version=None):
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     log_file = STATE_DIR / "reanchor.log"
+    _rotate_log_if_needed(log_file)
+    tag = f"{region_code}|IPv{ip_version}" if ip_version else region_code
 
     def log(level, msg):
-        line = f"[{datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S} UTC] [{level:<5}] [{region_code}] {msg}"
+        line = f"[{datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S} UTC] [{level:<5}] [{tag}] {msg}"
         try:
             print(line, flush=True)
         except BrokenPipeError:
@@ -327,10 +383,10 @@ def probe_yt(t: Transport, url):
 
 def run_probe(region, interface, log, ip_version=None):
     # 探针用干净的现代 Chrome 人设裸跑，不带养护 Cookie（原版 v4.2.3 的修正）
-    t = Transport("chrome142", interface, ip_version)
-    jump = probe_jump(t)
-    prem = probe_yt(t, "https://www.youtube.com/premium")
-    music = probe_yt(t, "https://music.youtube.com/")
+    with Transport("chrome142", interface, ip_version) as t:
+        jump = probe_jump(t)
+        prem = probe_yt(t, "https://www.youtube.com/premium")
+        music = probe_yt(t, "https://music.youtube.com/")
     target = geo_code(region)
     vals = [v for v in (jump, prem, music) if v]
     if not vals:
@@ -345,8 +401,10 @@ def run_probe(region, interface, log, ip_version=None):
            "ip_version": ip_version or "any",
            "jump": jump, "yt_premium": prem, "yt_music": music, "verdict": verdict}
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    with open(STATE_DIR / "probe_history.jsonl", "a", encoding="utf-8") as f:
+    probe_file = STATE_DIR / "probe_history.jsonl"
+    with open(probe_file, "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    _trim_probe_history_if_needed(probe_file)
     log("PROBE", verdict)
     return rec
 
@@ -370,33 +428,51 @@ def _maintain_key(region, ip_version):
     return f"{region['code']}|{ip_version or 'any'}"
 
 
+def _iter_lines_reverse(path: Path, chunk_size: int = 65536):
+    """从文件末尾分块倒序逐行读取，避免探针历史变大时把整个文件读进内存。"""
+    with path.open("rb") as f:
+        f.seek(0, os.SEEK_END)
+        pos = f.tell()
+        buf = b""
+        while pos > 0:
+            step = min(chunk_size, pos)
+            pos -= step
+            f.seek(pos)
+            buf = f.read(step) + buf
+            lines = buf.split(b"\n")
+            buf = lines[0]
+            for raw in reversed(lines[1:]):
+                if raw:
+                    yield raw.decode("utf-8", "replace")
+        if buf:
+            yield buf.decode("utf-8", "replace")
+
+
 def _ok_streak(region, ip_version):
-    """读探针历史，返回尾部连续 OK 的 (条数, 起始时间)；无记录返回 (0, None)。"""
+    """倒序读探针历史，返回尾部连续 OK 的 (条数, 起始时间)；无记录返回 (0, None)。"""
     path = STATE_DIR / "probe_history.jsonl"
     if not path.exists():
         return 0, None
     want_v = ip_version or "any"
-    recs = []
+    count, start = 0, None
     try:
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line in _iter_lines_reverse(path):
             try:
                 rec = json.loads(line)
             except Exception:
                 continue
-            if rec.get("region") == region["code"] and rec.get("ip_version", "any") == want_v:
-                recs.append(rec)
+            if rec.get("region") != region["code"] or rec.get("ip_version", "any") != want_v:
+                continue
+            if str(rec.get("verdict", "")).startswith("OK"):
+                count += 1
+                try:
+                    start = datetime.fromisoformat(rec["ts"])
+                except Exception:
+                    pass
+            else:
+                break
     except Exception:
         return 0, None
-    count, start = 0, None
-    for rec in reversed(recs):
-        if str(rec.get("verdict", "")).startswith("OK"):
-            count += 1
-            try:
-                start = datetime.fromisoformat(rec["ts"])
-            except Exception:
-                pass
-        else:
-            break
     return count, start
 
 
@@ -548,41 +624,48 @@ def run_session(region, args, log):
     total = args.actions if args.actions else random.randint(5, 8)
     headers_base = {"User-Agent": ua, "Accept-Language": accept_language(region)}
     referers = {}
-    t = Transport(impersonate, args.bind, ipv)
-
-    for i in range(1, total + 1):
-        kind = pick_kind(platform)
-        # Maps 动作 75% 用本地设施词（真人在地图里的搜法），热搜词留给 Search/News
-        if kind == "maps" and random.random() < 0.75:
-            kw = map_local_term(region)
-        else:
-            kw = random.choice(keywords)
-        lat = jitter_coord(home_lat, 1)
-        lon = jitter_coord(home_lon, 1)
-        url = build_action(kind, platform, region, kw, lat, lon, lang_qs)
-        headers = dict(headers_base)
-        if kind in referers and random.random() < 0.7:
-            headers["Referer"] = referers[kind]
-        if args.dry_run:
-            log("DRY", f"动作[{i}/{total}] {kind:<8} {url[:110]}")
-            continue
-        try:
-            code, _, _, new_cookies = t.get(url, headers=headers, cookies=cookies)
-            cookies.update({k: v for k, v in new_cookies.items() if v})
-            if 200 <= code < 400:
-                referers[kind] = url
-            log("EXEC", f"动作[{i}/{total}] {kind:<8} HTTP {code} | {kw[:24]} | {lat},{lon}")
-        except Exception as e:
-            log("WARN", f"动作[{i}/{total}] {kind} 失败: {type(e).__name__}: {e}")
-        if i < total:
-            wait = random.randint(1, 3) if args.fast else random.randint(45, 75)
-            log("WAIT", f"模拟阅读停留 {wait}s")
-            time.sleep(wait)
+    with Transport(impersonate, args.bind, ipv) as t:
+        for i in range(1, total + 1):
+            kind = pick_kind(platform)
+            # Maps 动作 75% 用本地设施词（真人在地图里的搜法），热搜词留给 Search/News
+            if kind == "maps" and random.random() < 0.75:
+                kw = map_local_term(region)
+            else:
+                kw = random.choice(keywords)
+            lat = jitter_coord(home_lat, 1)
+            lon = jitter_coord(home_lon, 1)
+            url = build_action(kind, platform, region, kw, lat, lon, lang_qs)
+            headers = dict(headers_base)
+            if kind in referers and random.random() < 0.7:
+                headers["Referer"] = referers[kind]
+            if args.dry_run:
+                log("DRY", f"动作[{i}/{total}] {kind:<8} {url[:110]}")
+                continue
+            try:
+                code, _, _, new_cookies = t.get(url, headers=headers, cookies=cookies)
+                cookies.update({k: v for k, v in new_cookies.items() if v})
+                if 200 <= code < 400:
+                    referers[kind] = url
+                log("EXEC", f"动作[{i}/{total}] {kind:<8} HTTP {code} | {kw[:24]} | {lat},{lon}")
+            except Exception as e:
+                log("WARN", f"动作[{i}/{total}] {kind} 失败: {type(e).__name__}: {e}")
+            if i < total:
+                wait = random.randint(1, 3) if args.fast else random.randint(45, 75)
+                log("WAIT", f"模拟阅读停留 {wait}s")
+                time.sleep(wait)
 
     if not args.dry_run:
         cookie_file.write_text(json.dumps(cookies, ensure_ascii=False), encoding="utf-8")
         log("INFO", f"Cookie 已存回（{len(cookies)} 条），身份连续性保留")
     return True
+
+
+def _resolve_ip_versions(ip_version):
+    if ip_version == "both":
+        return ["4", "6"]
+    if ip_version in ("4", "6"):
+        return [ip_version]
+    return [None]
 
 
 def main():
@@ -591,13 +674,15 @@ def main():
     sub.add_parser("regions")
 
     def add_ip_version(p):
-        p.add_argument("--ip-version", choices=["4", "6"], default=None,
-                       help="强制出口协议族：4 只用 IPv4、6 只用 IPv6（等同 curl -4/-6）；不给则跟随系统")
+        p.add_argument("--ip-version", choices=["4", "6", "both"], default=None,
+                       help="强制出口协议族：4 只用 IPv4、6 只用 IPv6、both 同时养护 v4 和 v6；不给则跟随系统")
         # 注意：不能用 -4/-6 短旗，会让 argparse 把 --lon -121.9 的负数经度当成选项
         p.add_argument("--ipv4", dest="ip_version", action="store_const", const="4",
                        help="同 --ip-version 4")
         p.add_argument("--ipv6", dest="ip_version", action="store_const", const="6",
                        help="同 --ip-version 6")
+        p.add_argument("--dual-stack", dest="ip_version", action="store_const", const="both",
+                       help="同 --ip-version both（单进程同时养护 IPv4 和 IPv6）")
 
     fp = sub.add_parser("fingerprint")
     add_ip_version(fp)
@@ -624,25 +709,24 @@ def main():
         for r in regions.values():
             print(f"{r['code']:<28} {r['name']:<34} {r['lat']},{r['lon']}  hl={r['hl']} gl={r['gl']}")
         return
+    ip_versions = _resolve_ip_versions(args.ip_version)
     if args.cmd == "fingerprint":
-        ip = public_ip(None, args.ip_version)
-        fam = f"（强制 IPv{args.ip_version}）" if args.ip_version else ""
-        print(f"出口 IP: {ip}{fam}")
-        if HAVE_CFFI:
-            for target in ("chrome142", "firefox133", "safari184_ios"):
-                try:
-                    kw = dict(impersonate=target, timeout=12)
-                    opts = _ipresolve(args.ip_version)
-                    if opts:
-                        kw["curl_options"] = opts
-                    r = cffi_requests.get("https://tls.browserleaks.com/json", **kw)
-                    d = json.loads(r.text)
-                    print(f"{target:<16} UA={d.get('user_agent')[:70]}...")
-                    print(f"{'':<16} JA4={d.get('ja4')}  JA3={d.get('ja3_hash')}")
-                except Exception as e:
-                    print(f"{target}: 失败 {e}")
-        else:
-            print("未装 curl_cffi，无法做指纹自查")
+        for ipv in ip_versions:
+            ip = public_ip(None, ipv)
+            fam = f"（强制 IPv{ipv}）" if ipv else ""
+            print(f"出口 IP: {ip}{fam}")
+            if HAVE_CFFI:
+                for target in ("chrome142", "firefox133", "safari184_ios"):
+                    try:
+                        with Transport(target, None, ipv) as t:
+                            _, _, text, _ = t.get("https://tls.browserleaks.com/json")
+                        d = json.loads(text)
+                        print(f"{target:<16} UA={d.get('user_agent')[:70]}...")
+                        print(f"{'':<16} JA4={d.get('ja4')}  JA3={d.get('ja3_hash')}")
+                    except Exception as e:
+                        print(f"{target}: 失败 {e}")
+            else:
+                print("未装 curl_cffi，无法做指纹自查")
         return
 
     if (args.lat is None) != (args.lon is None):
@@ -662,24 +746,41 @@ def main():
     else:
         print("必须给 --region 或 --lat/--lon 其中一组")
         sys.exit(2)
-    log = make_logger(region["code"])
-    # 保养模式决策放在错峰休眠之前：判为 skip 的轮次直接退出，不浪费等待也不发请求
-    if args.cmd == "run":
-        mode = decide_maintain(region, args, log)
-        if mode == "skip":
-            return
-        if mode == "light":
-            args.actions = MAINTAIN_LIGHT_ACTIONS
-    # 后台由 cron 唤醒时先随机错峰（原版的 jitter 防惊群），终端手动跑不睡
-    if args.cmd == "run" and not sys.stdout.isatty() and not args.fast and not args.dry_run:
-        jitter = random.randint(0, 180)
-        log("INFO", f"后台唤醒，随机错峰休眠 {jitter}s")
-        time.sleep(jitter)
+    if args.bind and args.ip_version == "both":
+        print("--bind 指定单一出口 IP 时，不能与 --ip-version both / --dual-stack 同用")
+        sys.exit(2)
+
     if args.cmd == "probe":
-        run_probe(region, args.bind, log, args.ip_version)
-    else:
-        if run_session(region, args, log) and not args.no_probe and not args.dry_run:
-            run_probe(region, args.bind, log, args.ip_version)
+        for ipv in ip_versions:
+            log = make_logger(region["code"], ipv)
+            run_probe(region, args.bind, log, ipv)
+        return
+
+    # run 模式：先对每个协议族独立做保养决策；全部 skip 则直接退出不休眠
+    plan = []
+    for ipv in ip_versions:
+        vargs = argparse.Namespace(**vars(args))
+        vargs.ip_version = ipv
+        log = make_logger(region["code"], ipv)
+        mode = decide_maintain(region, vargs, log)
+        if mode == "skip":
+            continue
+        if mode == "light":
+            vargs.actions = MAINTAIN_LIGHT_ACTIONS
+        plan.append((ipv, vargs, log))
+
+    if not plan:
+        return
+
+    # 后台由 cron 唤醒时先随机错峰一次（原版的 jitter 防惊群），终端手动跑不睡
+    if not sys.stdout.isatty() and not args.fast and not args.dry_run:
+        jitter = random.randint(0, 180)
+        plan[0][2]("INFO", f"后台唤醒，随机错峰休眠 {jitter}s")
+        time.sleep(jitter)
+
+    for ipv, vargs, log in plan:
+        if run_session(region, vargs, log) and not vargs.no_probe and not vargs.dry_run:
+            run_probe(region, args.bind, log, ipv)
 
 
 if __name__ == "__main__":
